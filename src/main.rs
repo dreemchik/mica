@@ -11,7 +11,9 @@ use fontdue::{Font, FontSettings};
 use html5ever::tendril::TendrilSink;
 use html5ever::{parse_document, ParseOpts};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
-use tiny_skia::{Color, Paint, Pixmap, PixmapPaint, Rect, Transform};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
+};
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -21,15 +23,16 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 const PAD: i32 = 24;
-const HEADER: i32 = 52;
+const HEADER: i32 = 64;
+const ACCENT: [u8; 3] = [182, 154, 255];
 const STATUS_H: i32 = 26;
 
-const BTN_BACK: (f32, f32, f32, f32) = (6.0, 8.0, 32.0, 36.0);
-const BTN_FWD: (f32, f32, f32, f32) = (42.0, 8.0, 32.0, 36.0);
-const BTN_RELOAD: (f32, f32, f32, f32) = (78.0, 8.0, 32.0, 36.0);
+const BTN_BACK: (f32, f32, f32, f32) = (12.0, 12.0, 40.0, 40.0);
+const BTN_FWD: (f32, f32, f32, f32) = (56.0, 12.0, 40.0, 40.0);
+const BTN_RELOAD: (f32, f32, f32, f32) = (100.0, 12.0, 40.0, 40.0);
 
 fn addr_rect(w: u32) -> (f32, f32, f32, f32) {
-    (118.0, 6.0, (w as f32 - 126.0).max(100.0), 40.0)
+    (152.0, 12.0, (w as f32 - 164.0).max(100.0), 40.0)
 }
 
 fn in_rect(x: f32, y: f32, r: (f32, f32, f32, f32)) -> bool {
@@ -795,6 +798,67 @@ fn fill_rect(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: [u8; 3]) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Icon {
+    Back,
+    Forward,
+    Reload,
+}
+
+fn fill_round(pix: &mut Pixmap, (x, y, w, h): (f32, f32, f32, f32), radius: f32, color: [u8; 3]) {
+    let r = radius.min(w / 2.0).min(h / 2.0);
+    let mut path = PathBuilder::new();
+    path.move_to(x + r, y);
+    path.line_to(x + w - r, y);
+    path.quad_to(x + w, y, x + w, y + r);
+    path.line_to(x + w, y + h - r);
+    path.quad_to(x + w, y + h, x + w - r, y + h);
+    path.line_to(x + r, y + h);
+    path.quad_to(x, y + h, x, y + h - r);
+    path.line_to(x, y + r);
+    path.quad_to(x, y, x + r, y);
+    path.close();
+    if let Some(path) = path.finish() {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(color[0], color[1], color[2], 255);
+        pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn draw_icon(pix: &mut Pixmap, (x, y, w, h): (f32, f32, f32, f32), icon: Icon, color: [u8; 3]) {
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let mut path = PathBuilder::new();
+    match icon {
+        Icon::Back => {
+            path.move_to(cx + 3.0, cy - 7.0);
+            path.line_to(cx - 4.0, cy);
+            path.line_to(cx + 3.0, cy + 7.0);
+        }
+        Icon::Forward => {
+            path.move_to(cx - 3.0, cy - 7.0);
+            path.line_to(cx + 4.0, cy);
+            path.line_to(cx - 3.0, cy + 7.0);
+        }
+        Icon::Reload => {
+            // Дуга в 300 градусов и наконечник стрелки.
+            for i in 0..=30 {
+                let a = (i as f32 * 10.0 - 30.0).to_radians();
+                let (px, py) = (cx + 7.5 * a.cos(), cy + 7.5 * a.sin());
+                if i == 0 { path.move_to(px, py) } else { path.line_to(px, py) }
+            }
+            path.move_to(cx + 7.5, cy - 8.0);
+            path.line_to(cx + 6.5, cy - 3.75);
+            path.line_to(cx + 2.0, cy - 4.5);
+        }
+    }
+    if let Some(path) = path.finish() {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(color[0], color[1], color[2], 255);
+        let stroke = Stroke { width: 2.0, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+        pix.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
 fn render(
     width: u32,
     height: u32,
@@ -807,32 +871,55 @@ fn render(
     hover_link: &Option<String>,
     scroll: i32,
     cache: &mut GlyphCache,
+    mouse: (f32, f32),
+    can_back: bool,
+    can_forward: bool,
+    loading: bool,
 ) -> Pixmap {
     let t = Instant::now();
     let mut pix = Pixmap::new(width, height).unwrap();
     pix.fill(Color::from_rgba8(255, 255, 255, 255));
 
-    // Панель навигации
-    fill_rect(&mut pix, 0.0, 0.0, width as f32, HEADER as f32, [32, 34, 41]);
-    fill_rect(&mut pix, BTN_BACK.0, BTN_BACK.1, BTN_BACK.2, BTN_BACK.3, [52, 56, 66]);
-    fill_rect(&mut pix, BTN_FWD.0, BTN_FWD.1, BTN_FWD.2, BTN_FWD.3, [52, 56, 66]);
-    fill_rect(&mut pix, BTN_RELOAD.0, BTN_RELOAD.1, BTN_RELOAD.2, BTN_RELOAD.3, [52, 56, 66]);
-    draw_text(cache, &mut pix, font, "<", 17, 32, 18.0, [220, 225, 235]);
-    draw_text(cache, &mut pix, font, ">", 53, 32, 18.0, [220, 225, 235]);
-    draw_text(cache, &mut pix, font, "R", 90, 32, 15.0, [220, 225, 235]);
+    // Панель навигации: мягкий градиент, круглые кнопки, строка-«таблетка».
+    for y in 0..HEADER {
+        let t = y as f32 / HEADER as f32;
+        let mix = |a: f32, b: f32| (a + (b - a) * t) as u8;
+        fill_rect(&mut pix, 0.0, y as f32, width as f32, 1.0, [mix(34.0, 22.0), mix(30.0, 24.0), mix(48.0, 34.0)]);
+    }
+    for (rect, icon, enabled) in [
+        (BTN_BACK, Icon::Back, can_back),
+        (BTN_FWD, Icon::Forward, can_forward),
+        (BTN_RELOAD, Icon::Reload, true),
+    ] {
+        if enabled && in_rect(mouse.0, mouse.1, rect) {
+            fill_round(&mut pix, rect, 20.0, [62, 56, 84]);
+        }
+        let color = if enabled { [232, 230, 242] } else { [98, 96, 112] };
+        draw_icon(&mut pix, rect, icon, color);
+    }
 
     let ar = addr_rect(width);
-    fill_rect(&mut pix, ar.0, ar.1, ar.2, ar.3, if editing { [44, 49, 62] } else { [22, 24, 30] });
-    if editing {
-        fill_rect(&mut pix, ar.0, ar.1, ar.2, 1.0, [90, 155, 240]);
-        fill_rect(&mut pix, ar.0, ar.1 + ar.3 - 1.0, ar.2, 1.0, [90, 155, 240]);
-    }
-    let shown = if editing {
-        format!("{input}|")
+    let border = if editing {
+        ACCENT
+    } else if in_rect(mouse.0, mouse.1, ar) {
+        [92, 86, 118]
     } else {
-        url.to_string()
+        [62, 58, 80]
     };
-    draw_text(cache, &mut pix, font, &shown, (ar.0 + 12.0) as i32, 30, 14.0, [235, 238, 245]);
+    fill_round(&mut pix, ar, 20.0, border);
+    fill_round(&mut pix, (ar.0 + 1.0, ar.1 + 1.0, ar.2 - 2.0, ar.3 - 2.0), 19.0, [40, 37, 56]);
+    let mut shown = if editing { format!("{input}|") } else { url.to_string() };
+    // Длинный адрес не должен вылезать за строку: при вводе видим конец, иначе начало.
+    let text_w = |t: &str| t.chars().map(|c| font.metrics(c, 14.0).advance_width).sum::<f32>();
+    while !shown.is_empty() && text_w(&shown) > ar.2 - 36.0 {
+        if editing { shown.remove(0); } else { shown.pop(); }
+    }
+    draw_text(cache, &mut pix, font, &shown, (ar.0 + 18.0) as i32, 37, 14.0, [236, 234, 246]);
+
+    // Полоска загрузки под панелью.
+    if loading {
+        fill_rect(&mut pix, 0.0, (HEADER - 3) as f32, width as f32, 3.0, ACCENT);
+    }
 
     let mut content_top = HEADER;
     if !status.is_empty() {
@@ -889,6 +976,7 @@ struct Loaded {
 struct App {
     proxy: EventLoopProxy<Loaded>,
     load_id: u64,
+    loading: bool,
     glyphs: GlyphCache,
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
@@ -915,6 +1003,7 @@ impl App {
         Self {
             proxy,
             load_id: 0,
+            loading: false,
             glyphs: HashMap::new(),
             window: None,
             surface: None,
@@ -951,6 +1040,7 @@ impl App {
     /// Запускает загрузку в фоне: окно не зависает.
     fn load(&mut self, url: String, push_history: bool) {
         self.load_id += 1;
+        self.loading = true;
         let id = self.load_id;
         let proxy = self.proxy.clone();
         self.editing = false;
@@ -970,6 +1060,7 @@ impl App {
         if msg.id != self.load_id {
             return;
         }
+        self.loading = false;
         let Loaded { url, push_history, result, .. } = msg;
         match result {
             Ok((pieces, rules, title)) => {
@@ -1116,6 +1207,10 @@ impl App {
     }
 
     fn on_cursor_moved(&mut self, x: f32, y: f32) {
+        // Подсветка кнопок панели следует за мышью.
+        if y <= (HEADER + 8) as f32 {
+            self.redraw();
+        }
         let link = if y > HEADER as f32 {
             self.doc.hit_link(x, y + self.scroll as f32)
         } else {
@@ -1175,6 +1270,11 @@ impl ApplicationHandler<Loaded> for App {
                 self.clamp_scroll();
                 self.redraw();
             }
+            WindowEvent::CursorLeft { .. } => {
+                self.mouse_x = -1.0;
+                self.mouse_y = -1.0;
+                self.redraw();
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_x = position.x as f32;
                 self.mouse_y = position.y as f32;
@@ -1216,6 +1316,10 @@ impl ApplicationHandler<Loaded> for App {
                     w.get(), h.get(), &self.font, &self.doc, &self.url, &self.input,
                     self.editing, &self.status, &self.hover_link, self.scroll,
                     &mut self.glyphs,
+                    (self.mouse_x, self.mouse_y),
+                    self.history_pos > 0,
+                    self.history_pos + 1 < self.history.len(),
+                    self.loading,
                 );
                 let mut buffer = surface.buffer_mut().unwrap();
                 for (dst, px) in buffer.iter_mut().zip(pix.data().chunks_exact(4)) {
