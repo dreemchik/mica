@@ -19,11 +19,24 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 const PAD: i32 = 24;
 const HEADER: i32 = 64;
+const SIDEBAR: u32 = 200;
+const TAB_H: f32 = 36.0;
+const NEW_TAB: (f32, f32, f32, f32) = (10.0, 12.0, 180.0, 40.0);
+
+/// Строка вкладки и крестик закрытия в боковой панели.
+fn tab_rect(i: usize) -> (f32, f32, f32, f32) {
+    (10.0, 64.0 + i as f32 * (TAB_H + 4.0), 180.0, TAB_H)
+}
+
+fn close_rect(i: usize) -> (f32, f32, f32, f32) {
+    let t = tab_rect(i);
+    (t.0 + t.2 - 28.0, t.1 + 6.0, 24.0, 24.0)
+}
 const ACCENT: [u8; 3] = [182, 154, 255];
 const STATUS_H: i32 = 26;
 
@@ -973,7 +986,65 @@ struct Loaded {
     result: Parsed,
 }
 
+/// Состояние неактивной вкладки. Активная живёт прямо в полях `App`.
+#[derive(Default)]
+struct Tab {
+    doc: Document,
+    url: String,
+    history: Vec<String>,
+    history_pos: usize,
+    scroll: i32,
+    status: String,
+    load_id: u64,
+    loading: bool,
+}
+
+fn tab_title(doc: &Document, url: &str) -> String {
+    let name = doc.title.as_deref().unwrap_or(url);
+    if name.is_empty() { "Новая вкладка".into() } else { name.to_string() }
+}
+
+fn render_sidebar(
+    pix: &mut Pixmap,
+    cache: &mut GlyphCache,
+    font: &Font,
+    titles: &[String],
+    active: usize,
+    mouse: (f32, f32),
+) {
+    let height = pix.height() as f32;
+    fill_rect(pix, 0.0, 0.0, SIDEBAR as f32, height, [24, 22, 34]);
+    let hover = if in_rect(mouse.0, mouse.1, NEW_TAB) { [62, 56, 84] } else { [40, 37, 56] };
+    fill_round(pix, NEW_TAB, 20.0, hover);
+    draw_text(cache, pix, font, "+  Новая вкладка", 30, 37, 14.0, [232, 230, 242]);
+
+    for (i, title) in titles.iter().enumerate() {
+        let rect = tab_rect(i);
+        let hovered = in_rect(mouse.0, mouse.1, rect);
+        if i == active || hovered {
+            fill_round(pix, rect, 12.0, if i == active { [62, 56, 84] } else { [40, 37, 56] });
+        }
+        let mut short = String::new();
+        let mut w = 0.0;
+        for c in title.chars() {
+            w += font.metrics(c, 13.0).advance_width;
+            if w > rect.2 - 46.0 {
+                break;
+            }
+            short.push(c);
+        }
+        let color = if i == active { ACCENT } else { [190, 187, 204] };
+        draw_text(cache, pix, font, &short, 22, rect.1 as i32 + 23, 13.0, color);
+        if i == active || hovered {
+            draw_text(cache, pix, font, "×", close_rect(i).0 as i32 + 8, rect.1 as i32 + 23, 15.0, [190, 187, 204]);
+        }
+    }
+}
+
 struct App {
+    tabs: Vec<Tab>,
+    active: usize,
+    next_load_id: u64,
     proxy: EventLoopProxy<Loaded>,
     load_id: u64,
     loading: bool,
@@ -1003,6 +1074,9 @@ impl App {
         Self {
             proxy,
             load_id: 0,
+            tabs: vec![Tab::default()],
+            active: 0,
+            next_load_id: 0,
             loading: false,
             glyphs: HashMap::new(),
             window: None,
@@ -1039,7 +1113,11 @@ impl App {
 
     /// Запускает загрузку в фоне: окно не зависает.
     fn load(&mut self, url: String, push_history: bool) {
-        self.load_id += 1;
+        if url.is_empty() {
+            return;
+        }
+        self.next_load_id += 1;
+        self.load_id = self.next_load_id;
         self.loading = true;
         let id = self.load_id;
         let proxy = self.proxy.clone();
@@ -1057,9 +1135,100 @@ impl App {
 
     fn finish_load(&mut self, msg: Loaded) {
         // Пока грузилось, пользователь мог открыть другую страницу.
-        if msg.id != self.load_id {
+        if msg.id == self.load_id {
+            self.apply_load(msg);
             return;
         }
+        // Ответ для фоновой вкладки: временно делаем её текущей.
+        let found = (0..self.tabs.len()).find(|&i| i != self.active && self.tabs[i].load_id == msg.id);
+        if let Some(i) = found {
+            let mut tab = std::mem::take(&mut self.tabs[i]);
+            self.swap_tab(&mut tab);
+            let editing = self.editing;
+            self.apply_load(msg);
+            self.editing = editing;
+            self.swap_tab(&mut tab);
+            self.tabs[i] = tab;
+            self.update_title();
+            self.redraw();
+        }
+    }
+
+    fn swap_tab(&mut self, tab: &mut Tab) {
+        use std::mem::swap;
+        swap(&mut self.doc, &mut tab.doc);
+        swap(&mut self.url, &mut tab.url);
+        swap(&mut self.history, &mut tab.history);
+        swap(&mut self.history_pos, &mut tab.history_pos);
+        swap(&mut self.scroll, &mut tab.scroll);
+        swap(&mut self.status, &mut tab.status);
+        swap(&mut self.load_id, &mut tab.load_id);
+        swap(&mut self.loading, &mut tab.loading);
+    }
+
+    fn update_title(&self) {
+        if let Some(w) = &self.window {
+            w.set_title(&format!("MICA — {}", tab_title(&self.doc, &self.url)));
+        }
+    }
+
+    /// Убирает текущую вкладку в список и достаёт вкладку `i`.
+    fn switch_tab(&mut self, i: usize) {
+        if i == self.active || i >= self.tabs.len() {
+            return;
+        }
+        let mut current = Tab::default();
+        self.swap_tab(&mut current);
+        self.tabs[self.active] = current;
+        self.active = i;
+        let mut next = std::mem::take(&mut self.tabs[i]);
+        self.swap_tab(&mut next);
+        self.show_tab();
+    }
+
+    fn show_tab(&mut self) {
+        self.editing = false;
+        self.hover_link = None;
+        self.doc.layout(self.width, &self.font);
+        self.clamp_scroll();
+        self.update_title();
+        self.redraw();
+    }
+
+    fn new_tab(&mut self) {
+        // Больше вкладок в панель пока не помещается: прокрутки списка нет.
+        if tab_rect(self.tabs.len()).1 + TAB_H > self.height as f32 {
+            return;
+        }
+        self.tabs.push(Tab::default());
+        self.switch_tab(self.tabs.len() - 1);
+        self.focus_address();
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.swap_tab(&mut Tab::default());
+            self.show_tab();
+            self.focus_address();
+        } else if i == self.active {
+            self.tabs.remove(i);
+            self.active = i.min(self.tabs.len() - 1);
+            let mut next = std::mem::take(&mut self.tabs[self.active]);
+            self.swap_tab(&mut next);
+            self.show_tab();
+        } else {
+            self.tabs.remove(i);
+            if i < self.active {
+                self.active -= 1;
+            }
+            self.redraw();
+        }
+    }
+
+    fn apply_load(&mut self, msg: Loaded) {
         self.loading = false;
         let Loaded { url, push_history, result, .. } = msg;
         match result {
@@ -1122,13 +1291,20 @@ impl App {
         self.redraw();
     }
 
-    fn on_key(&mut self, key: Key, text: Option<&str>) {
+    fn on_key(&mut self, key: Key, physical: PhysicalKey, text: Option<&str>) {
         let ctrl = self.modifiers.control_key();
         let alt = self.modifiers.alt_key();
 
-        if ctrl && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("l")) {
-            self.focus_address();
-            return;
+        if ctrl {
+            match physical {
+                PhysicalKey::Code(KeyCode::KeyL) => return self.focus_address(),
+                PhysicalKey::Code(KeyCode::KeyT) => return self.new_tab(),
+                PhysicalKey::Code(KeyCode::KeyW) => return self.close_tab(self.active),
+                PhysicalKey::Code(KeyCode::Tab) => {
+                    return self.switch_tab((self.active + 1) % self.tabs.len());
+                }
+                _ => {}
+            }
         }
         if alt && key == Key::Named(NamedKey::ArrowLeft) {
             self.go_back();
@@ -1184,6 +1360,24 @@ impl App {
     }
 
     fn on_mouse_down(&mut self, x: f32, y: f32) {
+        if x < SIDEBAR as f32 {
+            if in_rect(x, y, NEW_TAB) {
+                self.new_tab();
+                return;
+            }
+            for i in 0..self.tabs.len() {
+                if in_rect(x, y, close_rect(i)) {
+                    self.close_tab(i);
+                    return;
+                }
+                if in_rect(x, y, tab_rect(i)) {
+                    self.switch_tab(i);
+                    return;
+                }
+            }
+            return;
+        }
+        let x = x - SIDEBAR as f32;
         if in_rect(x, y, BTN_BACK) {
             self.go_back();
             return;
@@ -1207,11 +1401,12 @@ impl App {
     }
 
     fn on_cursor_moved(&mut self, x: f32, y: f32) {
-        // Подсветка кнопок панели следует за мышью.
-        if y <= (HEADER + 8) as f32 {
+        // Подсветка панелей следует за мышью.
+        if x < (SIDEBAR + 8) as f32 || y <= (HEADER + 8) as f32 {
             self.redraw();
         }
-        let link = if y > HEADER as f32 {
+        let x = x - SIDEBAR as f32;
+        let link = if y > HEADER as f32 && x >= 0.0 {
             self.doc.hit_link(x, y + self.scroll as f32)
         } else {
             None
@@ -1244,7 +1439,7 @@ impl ApplicationHandler<Loaded> for App {
                 .create_window(
                     WindowAttributes::default()
                         .with_title("MICA — мини-движок")
-                        .with_inner_size(LogicalSize::new(900.0, 700.0)),
+                        .with_inner_size(LogicalSize::new(1100.0, 700.0)),
                 )
                 .unwrap(),
         );
@@ -1294,18 +1489,19 @@ impl ApplicationHandler<Loaded> for App {
                 self.go_forward();
             }
             WindowEvent::KeyboardInput {
-                event: winit::event::KeyEvent { state: ElementState::Pressed, logical_key, text, .. },
+                event: winit::event::KeyEvent { state: ElementState::Pressed, logical_key, physical_key, text, .. },
                 ..
             } => {
-                self.on_key(logical_key, text.as_deref());
+                self.on_key(logical_key, physical_key, text.as_deref());
             }
             WindowEvent::RedrawRequested => {
                 let Some(window) = &self.window else { return };
                 let Some(surface) = &mut self.surface else { return };
                 let size = window.inner_size();
                 let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
-                if w.get() != self.width || h.get() != self.height {
-                    self.width = w.get();
+                let page_w = w.get().saturating_sub(SIDEBAR).max(200);
+                if page_w != self.width || h.get() != self.height {
+                    self.width = page_w;
                     self.height = h.get();
                     self.doc.layout(self.width, &self.font);
                     let visible = (self.height as i32 - HEADER - STATUS_H).max(100);
@@ -1313,16 +1509,28 @@ impl ApplicationHandler<Loaded> for App {
                 }
                 surface.resize(w, h).unwrap();
                 let pix = render(
-                    w.get(), h.get(), &self.font, &self.doc, &self.url, &self.input,
+                    page_w, h.get(), &self.font, &self.doc, &self.url, &self.input,
                     self.editing, &self.status, &self.hover_link, self.scroll,
                     &mut self.glyphs,
-                    (self.mouse_x, self.mouse_y),
+                    (self.mouse_x - SIDEBAR as f32, self.mouse_y),
                     self.history_pos > 0,
                     self.history_pos + 1 < self.history.len(),
                     self.loading,
                 );
+                let mut full = Pixmap::new(w.get(), h.get()).unwrap();
+                full.draw_pixmap(SIDEBAR as i32, 0, pix.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                let titles: Vec<String> = (0..self.tabs.len())
+                    .map(|i| {
+                        if i == self.active {
+                            tab_title(&self.doc, &self.url)
+                        } else {
+                            tab_title(&self.tabs[i].doc, &self.tabs[i].url)
+                        }
+                    })
+                    .collect();
+                render_sidebar(&mut full, &mut self.glyphs, &self.font, &titles, self.active, (self.mouse_x, self.mouse_y));
                 let mut buffer = surface.buffer_mut().unwrap();
-                for (dst, px) in buffer.iter_mut().zip(pix.data().chunks_exact(4)) {
+                for (dst, px) in buffer.iter_mut().zip(full.data().chunks_exact(4)) {
                     *dst = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
                 }
                 buffer.present().unwrap();
