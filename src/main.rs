@@ -2,6 +2,7 @@
 //! Конвейер: HTTP -> HTML5 -> упрощённый CSS -> потоковая раскладка -> fontdue + tiny-skia -> winit.
 //! v0.2 добавляет: адресную строку, историю, кликабельные ссылки, hover-подсветку.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Instant;
@@ -76,6 +77,8 @@ struct Piece {
     id: Option<String>,
     inline_style: String,
     href: Option<String>,
+    /// Родительские элементы от корня: нужны для наследования и селекторов `div p`.
+    ancestors: Vec<Frame>,
 }
 
 #[derive(Clone, Debug)]
@@ -117,7 +120,12 @@ fn collect(
 ) {
     match &node.data {
         NodeData::Text { contents } => {
-            let text: String = contents.borrow().chars().collect();
+            // Невидимые символы (word joiner, zero-width и т.п.) рисовались квадратиками.
+            let text: String = contents
+                .borrow()
+                .chars()
+                .filter(|c| !matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}'))
+                .collect();
             if text.trim().is_empty() {
                 return;
             }
@@ -129,6 +137,7 @@ fn collect(
                     id: f.id.clone(),
                     inline_style: f.inline_style.clone(),
                     href: f.href.clone(),
+                    ancestors: stack[..stack.len() - 1].to_vec(),
                 });
             }
         }
@@ -166,6 +175,10 @@ fn collect(
                 }
                 return;
             }
+            let css_hidden = inline_style.replace(' ', "").to_lowercase().contains("display:none");
+            if css_hidden || get("hidden").is_some() {
+                return;
+            }
             if tag == "br" || tag == "hr" {
                 pieces.push(Piece {
                     text: "\n".into(),
@@ -174,6 +187,7 @@ fn collect(
                     id,
                     inline_style,
                     href: None,
+                    ancestors: stack.clone(),
                 });
                 return;
             }
@@ -197,7 +211,27 @@ fn collect(
     }
 }
 
-fn parse_html(html: &str, base: &str) -> (Vec<Piece>, Vec<CssRule>) {
+fn find_title(node: &Handle) -> Option<String> {
+    if let NodeData::Element { name, .. } = &node.data {
+        match &*name.local {
+            "svg" => return None,
+            "title" => {
+                let mut text = String::new();
+                for child in node.children.borrow().iter() {
+                    if let NodeData::Text { contents } = &child.data {
+                        text.push_str(&contents.borrow());
+                    }
+                }
+                let text = text.trim().to_string();
+                return (!text.is_empty()).then_some(text);
+            }
+            _ => {}
+        }
+    }
+    node.children.borrow().iter().find_map(find_title)
+}
+
+fn parse_html(html: &str, base: &str) -> (Vec<Piece>, Vec<CssRule>, Option<String>) {
     let t = Instant::now();
     let dom = parse_document(RcDom::default(), ParseOpts::default()).one(html);
     let mut pieces = Vec::new();
@@ -210,42 +244,129 @@ fn parse_html(html: &str, base: &str) -> (Vec<Piece>, Vec<CssRule>) {
         rules.len(),
         t.elapsed()
     );
-    (pieces, rules)
+    (pieces, rules, find_title(&dom.document))
+}
+
+/// Одна часть селектора: `div.note#main`.
+#[derive(Clone, Debug, Default)]
+struct Compound {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+}
+
+/// Селектор с потомками: `nav ul .item`.
+#[derive(Clone, Debug)]
+struct Selector {
+    parts: Vec<Compound>,
+    specificity: u32,
 }
 
 #[derive(Clone, Debug)]
 struct CssRule {
-    selectors: Vec<String>,
+    selector: Selector,
     props: Vec<(String, String)>,
+}
+
+fn parse_selector(text: &str) -> Option<Selector> {
+    // Неподдерживаемые селекторы пропускаем целиком, чтобы не применить лишнее.
+    if text.contains(|c| matches!(c, ':' | '[' | '>' | '+' | '~')) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut specificity = 0;
+    for word in text.split_whitespace() {
+        let mut part = Compound::default();
+        let mut rest = word;
+        while !rest.is_empty() {
+            let end = rest
+                .char_indices()
+                .skip(1)
+                .find(|(_, c)| matches!(c, '.' | '#'))
+                .map_or(rest.len(), |(i, _)| i);
+            let (token, tail) = rest.split_at(end);
+            if let Some(class) = token.strip_prefix('.') {
+                part.classes.push(class.to_string());
+                specificity += 10;
+            } else if let Some(id) = token.strip_prefix('#') {
+                part.id = Some(id.to_string());
+                specificity += 100;
+            } else if token != "*" {
+                part.tag = Some(token.to_lowercase());
+                specificity += 1;
+            }
+            rest = tail;
+        }
+        parts.push(part);
+    }
+    (!parts.is_empty()).then_some(Selector { parts, specificity })
+}
+
+/// Убирает комментарии и @-блоки (@media, @keyframes), которые движок не понимает.
+fn clean_css(css: &str) -> String {
+    let mut no_comments = String::new();
+    let mut rest = css;
+    while let Some((before, after)) = rest.split_once("/*") {
+        no_comments.push_str(before);
+        rest = after.split_once("*/").map_or("", |(_, tail)| tail);
+    }
+    no_comments.push_str(rest);
+
+    let mut out = String::new();
+    let mut depth = 0;
+    let mut in_at_rule = false;
+    for c in no_comments.chars() {
+        if depth == 0 && c == '@' {
+            in_at_rule = true;
+        }
+        if c == '{' {
+            depth += 1;
+        }
+        if !in_at_rule {
+            out.push(c);
+        }
+        if c == '}' && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                in_at_rule = false;
+            }
+        }
+        if c == ';' && depth == 0 {
+            in_at_rule = false;
+        }
+    }
+    out
+}
+
+fn parse_declarations(text: &str) -> Vec<(String, String)> {
+    text.split(';')
+        .filter_map(|d| d.split_once(':'))
+        .map(|(k, v)| {
+            let v = v.to_lowercase().replace("!important", "");
+            (k.trim().to_lowercase(), v.trim().to_string())
+        })
+        .collect()
 }
 
 fn parse_css(css: &str) -> Vec<CssRule> {
     let mut rules = Vec::new();
-    for block in css.split('}') {
-        let (sel_part, decl_part) = match block.split_once('{') {
-            Some(v) => v,
-            None => continue,
+    for block in clean_css(css).split('}') {
+        let Some((sel_part, decl_part)) = block.split_once('{') else {
+            continue;
         };
-        let selectors: Vec<String> = sel_part
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let props: Vec<(String, String)> = decl_part
-            .split(';')
-            .filter_map(|d| d.split_once(':'))
-            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_lowercase()))
-            .collect();
-        if !selectors.is_empty() {
-            rules.push(CssRule { selectors, props });
+        let props = parse_declarations(decl_part);
+        for selector in sel_part.split(',').filter_map(parse_selector) {
+            rules.push(CssRule { selector, props: props.clone() });
         }
     }
+    // Сортировка устойчивая: при равной специфичности побеждает более позднее правило.
+    rules.sort_by_key(|r| r.selector.specificity);
     rules
 }
 
 fn parse_color(value: &str) -> Option<[u8; 3]> {
     let v = value.trim();
-    if let Some(hex) = v.strip_prefix('#') {
+    if let Some(hex) = v.strip_prefix('#').filter(|h| h.chars().all(|c| c.is_ascii_hexdigit())) {
         if hex.len() == 3 {
             return Some([
                 u8::from_str_radix(&hex[0..1], 16).ok()? * 17,
@@ -281,18 +402,31 @@ fn parse_color(value: &str) -> Option<[u8; 3]> {
     }
 }
 
-fn selector_matches(sel: &str, piece: &Piece) -> bool {
-    if let Some(id) = &piece.id {
-        if sel == format!("#{id}") {
-            return true;
-        }
+fn compound_matches(part: &Compound, frame: &Frame) -> bool {
+    let classes = frame.class.as_deref().unwrap_or("");
+    part.tag.as_ref().map_or(true, |t| *t == frame.tag)
+        && part.id.as_ref().map_or(true, |id| frame.id.as_ref() == Some(id))
+        && part.classes.iter().all(|c| classes.split_whitespace().any(|x| x == c))
+}
+
+/// `chain` идёт от корня к элементу, для которого считается стиль.
+fn selector_matches(sel: &Selector, chain: &[&Frame]) -> bool {
+    let Some((last, parents)) = sel.parts.split_last() else {
+        return false;
+    };
+    let Some((frame, mut above)) = chain.split_last() else {
+        return false;
+    };
+    if !compound_matches(last, frame) {
+        return false;
     }
-    if let Some(class) = &piece.class {
-        if sel == format!(".{class}") {
-            return true;
-        }
+    for part in parents.iter().rev() {
+        let Some(i) = above.iter().rposition(|f| compound_matches(part, f)) else {
+            return false;
+        };
+        above = &above[..i];
     }
-    sel == piece.tag || sel == "*"
+    true
 }
 
 #[derive(Clone, Debug)]
@@ -303,6 +437,7 @@ struct Style {
     margin_bottom: f32,
     bold: bool,
     block: bool,
+    hidden: bool,
 }
 
 impl Default for Style {
@@ -314,6 +449,7 @@ impl Default for Style {
             margin_bottom: 10.0,
             bold: false,
             block: false,
+            hidden: false,
         }
     }
 }
@@ -336,6 +472,9 @@ fn apply_declarations(style: &mut Style, props: &[(String, String)]) {
                     style.font_size = num.clamp(8.0, 96.0);
                 }
             }
+            "display" => {
+                style.hidden |= v.starts_with("none");
+            }
             "font-weight" => {
                 if matches!(v.as_str(), "bold" | "700" | "800" | "900") {
                     style.bold = true;
@@ -352,29 +491,38 @@ fn apply_declarations(style: &mut Style, props: &[(String, String)]) {
 }
 
 fn compute_style(piece: &Piece, rules: &[CssRule]) -> Style {
+    let own = Frame {
+        tag: piece.tag.clone(),
+        class: piece.class.clone(),
+        id: piece.id.clone(),
+        inline_style: piece.inline_style.clone(),
+        href: None,
+    };
+    let mut chain: Vec<&Frame> = piece.ancestors.iter().collect();
+    // Для текста последний предок уже равен самому элементу, для br/hr — нет.
+    chain.push(&own);
+
     let mut s = Style::default();
-    match piece.tag.as_str() {
-        "h1" => { s.font_size = 32.0; s.bold = true; s.margin_bottom = 18.0; }
-        "h2" => { s.font_size = 26.0; s.bold = true; s.margin_bottom = 14.0; }
-        "h3" => { s.font_size = 21.0; s.bold = true; s.margin_bottom = 12.0; }
-        _ => {}
+    for i in 0..chain.len() {
+        let frame = chain[i];
+        // Фон и отступ не наследуются; цвет, шрифт и скрытость — переходят потомкам.
+        s.bg = None;
+        s.margin_bottom = 10.0;
+        match frame.tag.as_str() {
+            "h1" => { s.font_size = 32.0; s.bold = true; s.margin_bottom = 18.0; }
+            "h2" => { s.font_size = 26.0; s.bold = true; s.margin_bottom = 14.0; }
+            "h3" => { s.font_size = 21.0; s.bold = true; s.margin_bottom = 12.0; }
+            "hr" => s.margin_bottom = 4.0,
+            _ => {}
+        }
+        for rule in rules {
+            if selector_matches(&rule.selector, &chain[..=i]) {
+                apply_declarations(&mut s, &rule.props);
+            }
+        }
+        apply_declarations(&mut s, &parse_declarations(&frame.inline_style));
     }
     s.block = is_block_tag(&piece.tag);
-    if piece.tag == "hr" {
-        s.margin_bottom = 4.0;
-    }
-    for rule in rules {
-        if rule.selectors.iter().any(|sel| selector_matches(sel, piece)) {
-            apply_declarations(&mut s, &rule.props);
-        }
-    }
-    let inline: Vec<(String, String)> = piece
-        .inline_style
-        .split(';')
-        .filter_map(|d| d.split_once(':'))
-        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_lowercase()))
-        .collect();
-    apply_declarations(&mut s, &inline);
     s
 }
 
@@ -407,6 +555,7 @@ struct LineBox {
 struct Document {
     pieces: Vec<Piece>,
     rules: Vec<CssRule>,
+    title: Option<String>,
     lines: Vec<LineBox>,
     page_height: i32,
 }
@@ -521,6 +670,9 @@ impl Document {
 
         for piece in &self.pieces {
             let style = compute_style(piece, &self.rules);
+            if style.hidden {
+                continue;
+            }
             if piece.tag == "br" || piece.tag == "hr" {
                 if !flow.is_empty() {
                     let fs = flow_style.take().unwrap();
@@ -588,7 +740,23 @@ impl Document {
 // Отрисовка
 // ---------------------------------------------------------------------------
 
+/// Готовые картинки букв: (символ, размер, цвет) -> растр.
+type GlyphCache = HashMap<(char, u32, [u8; 3]), (fontdue::Metrics, Option<Pixmap>)>;
+
+fn rasterize_glyph(font: &Font, c: char, size: f32, color: [u8; 3]) -> (fontdue::Metrics, Option<Pixmap>) {
+    let (m, bitmap) = font.rasterize(c, size);
+    let glyph = Pixmap::new(m.width as u32, m.height as u32).map(|mut g| {
+        for (dst, &a) in g.data_mut().chunks_exact_mut(4).zip(&bitmap) {
+            let mul = |v: u8| (v as u32 * a as u32 / 255) as u8;
+            dst.copy_from_slice(&[mul(color[0]), mul(color[1]), mul(color[2]), a]);
+        }
+        g
+    });
+    (m, glyph)
+}
+
 fn draw_text(
+    cache: &mut GlyphCache,
     canvas: &mut Pixmap,
     font: &Font,
     text: &str,
@@ -599,18 +767,10 @@ fn draw_text(
 ) {
     let mut cursor = x as f32;
     for c in text.chars() {
-        let (m, bitmap) = font.rasterize(c, size);
-        if m.width > 0 && m.height > 0 {
-            let mut g = Pixmap::new(m.width as u32, m.height as u32).unwrap();
-            let data = g.data_mut();
-            for i in 0..bitmap.len() {
-                let a = bitmap[i] as u32;
-                let idx = i * 4;
-                data[idx] = ((color[0] as u32) * a / 255) as u8;
-                data[idx + 1] = ((color[1] as u32) * a / 255) as u8;
-                data[idx + 2] = ((color[2] as u32) * a / 255) as u8;
-                data[idx + 3] = a as u8;
-            }
+        let (m, glyph) = cache
+            .entry((c, size.to_bits(), color))
+            .or_insert_with(|| rasterize_glyph(font, c, size, color));
+        if let Some(g) = glyph {
             canvas.draw_pixmap(
                 cursor as i32 + m.xmin,
                 baseline - m.height as i32 - m.ymin,
@@ -646,6 +806,7 @@ fn render(
     status: &str,
     hover_link: &Option<String>,
     scroll: i32,
+    cache: &mut GlyphCache,
 ) -> Pixmap {
     let t = Instant::now();
     let mut pix = Pixmap::new(width, height).unwrap();
@@ -656,9 +817,9 @@ fn render(
     fill_rect(&mut pix, BTN_BACK.0, BTN_BACK.1, BTN_BACK.2, BTN_BACK.3, [52, 56, 66]);
     fill_rect(&mut pix, BTN_FWD.0, BTN_FWD.1, BTN_FWD.2, BTN_FWD.3, [52, 56, 66]);
     fill_rect(&mut pix, BTN_RELOAD.0, BTN_RELOAD.1, BTN_RELOAD.2, BTN_RELOAD.3, [52, 56, 66]);
-    draw_text(&mut pix, font, "<", 17, 32, 18.0, [220, 225, 235]);
-    draw_text(&mut pix, font, ">", 53, 32, 18.0, [220, 225, 235]);
-    draw_text(&mut pix, font, "R", 90, 32, 15.0, [220, 225, 235]);
+    draw_text(cache, &mut pix, font, "<", 17, 32, 18.0, [220, 225, 235]);
+    draw_text(cache, &mut pix, font, ">", 53, 32, 18.0, [220, 225, 235]);
+    draw_text(cache, &mut pix, font, "R", 90, 32, 15.0, [220, 225, 235]);
 
     let ar = addr_rect(width);
     fill_rect(&mut pix, ar.0, ar.1, ar.2, ar.3, if editing { [44, 49, 62] } else { [22, 24, 30] });
@@ -671,12 +832,12 @@ fn render(
     } else {
         url.to_string()
     };
-    draw_text(&mut pix, font, &shown, (ar.0 + 12.0) as i32, 30, 14.0, [235, 238, 245]);
+    draw_text(cache, &mut pix, font, &shown, (ar.0 + 12.0) as i32, 30, 14.0, [235, 238, 245]);
 
     let mut content_top = HEADER;
     if !status.is_empty() {
         fill_rect(&mut pix, 0.0, HEADER as f32, width as f32, STATUS_H as f32, [120, 36, 40]);
-        draw_text(&mut pix, font, status, PAD, HEADER + 18, 13.0, [255, 240, 240]);
+        draw_text(cache, &mut pix, font, status, PAD, HEADER + 18, 13.0, [255, 240, 240]);
         content_top += STATUS_H;
     }
 
@@ -694,7 +855,7 @@ fn render(
             let color = if hovered { [200, 65, 45] } else { span.color };
             let sy_span = span.y - scroll;
             let baseline = sy_span + span.height * 3 / 4;
-            draw_text(&mut pix, font, &span.text, PAD + span.x, baseline, span.size, color);
+            draw_text(cache, &mut pix, font, &span.text, PAD + span.x, baseline, span.size, color);
             if span.underline {
                 let u_color = if hovered { [200, 65, 45] } else { [32, 96, 210] };
                 fill_rect(
@@ -716,7 +877,7 @@ fn render(
 // Приложение
 // ---------------------------------------------------------------------------
 
-type Parsed = Result<(Vec<Piece>, Vec<CssRule>), String>;
+type Parsed = Result<(Vec<Piece>, Vec<CssRule>, Option<String>), String>;
 
 struct Loaded {
     id: u64,
@@ -728,6 +889,7 @@ struct Loaded {
 struct App {
     proxy: EventLoopProxy<Loaded>,
     load_id: u64,
+    glyphs: GlyphCache,
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     font: Font,
@@ -753,6 +915,7 @@ impl App {
         Self {
             proxy,
             load_id: 0,
+            glyphs: HashMap::new(),
             window: None,
             surface: None,
             font,
@@ -809,8 +972,8 @@ impl App {
         }
         let Loaded { url, push_history, result, .. } = msg;
         match result {
-            Ok((pieces, rules)) => {
-                self.doc = Document { pieces, rules, lines: Vec::new(), page_height: 0 };
+            Ok((pieces, rules, title)) => {
+                self.doc = Document { pieces, rules, title, lines: Vec::new(), page_height: 0 };
                 self.url = url.clone();
                 if push_history {
                     self.history.truncate(self.history_pos + 1);
@@ -830,7 +993,7 @@ impl App {
         }
         self.clamp_scroll();
         if let Some(w) = &self.window {
-            w.set_title(&format!("MICA — {}", self.url));
+            w.set_title(&format!("MICA — {}", self.doc.title.as_ref().unwrap_or(&self.url)));
         }
         self.redraw();
     }
@@ -1024,6 +1187,12 @@ impl ApplicationHandler<Loaded> for App {
             } => {
                 self.on_mouse_down(self.mouse_x, self.mouse_y);
             }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Back, .. } => {
+                self.go_back();
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Forward, .. } => {
+                self.go_forward();
+            }
             WindowEvent::KeyboardInput {
                 event: winit::event::KeyEvent { state: ElementState::Pressed, logical_key, text, .. },
                 ..
@@ -1046,6 +1215,7 @@ impl ApplicationHandler<Loaded> for App {
                 let pix = render(
                     w.get(), h.get(), &self.font, &self.doc, &self.url, &self.input,
                     self.editing, &self.status, &self.hover_link, self.scroll,
+                    &mut self.glyphs,
                 );
                 let mut buffer = surface.buffer_mut().unwrap();
                 for (dst, px) in buffer.iter_mut().zip(pix.data().chunks_exact(4)) {
@@ -1068,4 +1238,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new(font, start, event_loop.create_proxy());
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn color_of(html: &str, word: &str) -> [u8; 3] {
+        let (pieces, rules, _) = parse_html(html, "https://example.com/");
+        let piece = pieces.iter().find(|p| p.text.trim() == word).unwrap();
+        compute_style(piece, &rules).color
+    }
+
+    #[test]
+    fn inheritance_and_selectors() {
+        let html = "<style>/* c */ @media print { p { color: black } } \
+            body { color: red } div .a.b { color: blue }</style>\
+            <body><p>one</p><div><p class='b a'>two</p></div></body>";
+        assert_eq!(color_of(html, "one"), [220, 40, 40]);
+        assert_eq!(color_of(html, "two"), [40, 90, 220]);
+    }
+
+    #[test]
+    fn broken_color_does_not_panic() {
+        assert_eq!(parse_color("#a\u{44f}"), None);
+        assert!(parse_selector("\u{44f}.x").is_some());
+    }
 }
