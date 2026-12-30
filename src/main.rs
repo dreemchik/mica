@@ -15,7 +15,7 @@ use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
@@ -613,7 +613,7 @@ fn draw_text(
             }
             canvas.draw_pixmap(
                 cursor as i32 + m.xmin,
-                baseline + m.ymin,
+                baseline - m.height as i32 - m.ymin,
                 g.as_ref(),
                 &PixmapPaint::default(),
                 Transform::identity(),
@@ -693,7 +693,8 @@ fn render(
             let hovered = hover_link.as_ref() == span.href.as_ref() && span.href.is_some();
             let color = if hovered { [200, 65, 45] } else { span.color };
             let sy_span = span.y - scroll;
-            draw_text(&mut pix, font, &span.text, PAD + span.x, sy_span, span.size, color);
+            let baseline = sy_span + span.height * 3 / 4;
+            draw_text(&mut pix, font, &span.text, PAD + span.x, baseline, span.size, color);
             if span.underline {
                 let u_color = if hovered { [200, 65, 45] } else { [32, 96, 210] };
                 fill_rect(
@@ -715,7 +716,18 @@ fn render(
 // Приложение
 // ---------------------------------------------------------------------------
 
+type Parsed = Result<(Vec<Piece>, Vec<CssRule>), String>;
+
+struct Loaded {
+    id: u64,
+    url: String,
+    push_history: bool,
+    result: Parsed,
+}
+
 struct App {
+    proxy: EventLoopProxy<Loaded>,
+    load_id: u64,
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     font: Font,
@@ -737,8 +749,10 @@ struct App {
 }
 
 impl App {
-    fn new(font: Font, start_url: String) -> Self {
+    fn new(font: Font, start_url: String, proxy: EventLoopProxy<Loaded>) -> Self {
         Self {
+            proxy,
+            load_id: 0,
             window: None,
             surface: None,
             font,
@@ -771,8 +785,30 @@ impl App {
         }
     }
 
+    /// Запускает загрузку в фоне: окно не зависает.
     fn load(&mut self, url: String, push_history: bool) {
-        match fetch(&url).map(|html| parse_html(&html, &url)) {
+        self.load_id += 1;
+        let id = self.load_id;
+        let proxy = self.proxy.clone();
+        self.editing = false;
+        if let Some(w) = &self.window {
+            w.set_title("MICA — загрузка…");
+        }
+        self.redraw();
+        std::thread::spawn(move || {
+            let result = fetch(&url).map(|html| parse_html(&html, &url));
+            // Ошибка отправки значит, что окно уже закрыто.
+            let _ = proxy.send_event(Loaded { id, url, push_history, result });
+        });
+    }
+
+    fn finish_load(&mut self, msg: Loaded) {
+        // Пока грузилось, пользователь мог открыть другую страницу.
+        if msg.id != self.load_id {
+            return;
+        }
+        let Loaded { url, push_history, result, .. } = msg;
+        match result {
             Ok((pieces, rules)) => {
                 self.doc = Document { pieces, rules, lines: Vec::new(), page_height: 0 };
                 self.url = url.clone();
@@ -936,7 +972,11 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<Loaded> for App {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, msg: Loaded) {
+        self.finish_load(msg);
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -1024,8 +1064,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|_| std::fs::read("C:\\Windows\\Fonts\\arial.ttf"))?;
     let font = Font::from_bytes(font_data, FontSettings::default())?;
 
-    let event_loop = winit::event_loop::EventLoop::new()?;
-    let mut app = App::new(font, start);
+    let event_loop = winit::event_loop::EventLoop::<Loaded>::with_user_event().build()?;
+    let mut app = App::new(font, start, event_loop.create_proxy());
     event_loop.run_app(&mut app)?;
     Ok(())
 }
