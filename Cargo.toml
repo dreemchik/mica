@@ -1,0 +1,20 @@
+[package]
+name = "mica"
+version = "0.2.0"
+edition = "2021"
+description = "Лёгкий экспериментальный браузерный движок на Rust"
+
+[dependencies]
+winit = "0.30"
+softbuffer = "0.4"
+tiny-skia = "0.12"
+fontdue = "0.9"
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
+ureq = { version = "2.12", features = ["tls"] }
+url = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

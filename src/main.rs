@@ -1,0 +1,1031 @@
+//! MICA 0.2 — минимальный браузерный движок на Rust без WebView2.
+//! Конвейер: HTTP -> HTML5 -> упрощённый CSS -> потоковая раскладка -> fontdue + tiny-skia -> winit.
+//! v0.2 добавляет: адресную строку, историю, кликабельные ссылки, hover-подсветку.
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::Instant;
+
+use fontdue::{Font, FontSettings};
+use html5ever::tendril::TendrilSink;
+use html5ever::{parse_document, ParseOpts};
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use tiny_skia::{Color, Paint, Pixmap, PixmapPaint, Rect, Transform};
+use url::Url;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
+
+const PAD: i32 = 24;
+const HEADER: i32 = 52;
+const STATUS_H: i32 = 26;
+
+const BTN_BACK: (f32, f32, f32, f32) = (6.0, 8.0, 32.0, 36.0);
+const BTN_FWD: (f32, f32, f32, f32) = (42.0, 8.0, 32.0, 36.0);
+const BTN_RELOAD: (f32, f32, f32, f32) = (78.0, 8.0, 32.0, 36.0);
+
+fn addr_rect(w: u32) -> (f32, f32, f32, f32) {
+    (118.0, 6.0, (w as f32 - 126.0).max(100.0), 40.0)
+}
+
+fn in_rect(x: f32, y: f32, r: (f32, f32, f32, f32)) -> bool {
+    x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3
+}
+
+// ---------------------------------------------------------------------------
+// Загрузка и разбор
+// ---------------------------------------------------------------------------
+
+fn normalize_url(input: &str) -> Result<String, String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err("пустой адрес".into());
+    }
+    let raw = if s.contains("://") || s.starts_with("file:") || s.starts_with("about:") {
+        s.to_string()
+    } else {
+        format!("https://{s}")
+    };
+    let parsed = Url::parse(&raw).map_err(|e| format!("неверный адрес: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(parsed.to_string()),
+        other => Err(format!("схема '{other}' пока не поддерживается")),
+    }
+}
+
+fn fetch(url: &str) -> Result<String, String> {
+    let t = Instant::now();
+    let body = ureq::get(url)
+        .set("User-Agent", "MICA/0.2 (mini rust engine)")
+        .call()
+        .map_err(|e| format!("ошибка сети: {e}"))?
+        .into_string()
+        .map_err(|e| format!("кодировка ответа: {e}"))?;
+    println!("[fetch] {} байт за {:?}", body.len(), t.elapsed());
+    Ok(body)
+}
+
+#[derive(Clone, Debug)]
+struct Piece {
+    text: String,
+    tag: String,
+    class: Option<String>,
+    id: Option<String>,
+    inline_style: String,
+    href: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Frame {
+    tag: String,
+    class: Option<String>,
+    id: Option<String>,
+    inline_style: String,
+    href: Option<String>,
+}
+
+fn resolve_href(base: &str, href: &str) -> Option<String> {
+    let lower = href.trim().to_lowercase();
+    if lower.starts_with("javascript:") || lower.starts_with("mailto:") || lower.starts_with("tel:") {
+        return None;
+    }
+    Url::parse(base)
+        .ok()
+        .and_then(|b| b.join(href.trim()).ok())
+        .map(|u| u.to_string())
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            | "li" | "ul" | "ol" | "section" | "article" | "header" | "footer"
+            | "blockquote" | "pre" | "tr" | "table" | "form" | "figure" | "nav"
+            | "main" | "aside" | "hr"
+    )
+}
+
+fn collect(
+    node: &Handle,
+    pieces: &mut Vec<Piece>,
+    css: &mut String,
+    stack: &mut Vec<Frame>,
+    base: &str,
+) {
+    match &node.data {
+        NodeData::Text { contents } => {
+            let text: String = contents.borrow().chars().collect();
+            if text.trim().is_empty() {
+                return;
+            }
+            if let Some(f) = stack.last() {
+                pieces.push(Piece {
+                    text,
+                    tag: f.tag.clone(),
+                    class: f.class.clone(),
+                    id: f.id.clone(),
+                    inline_style: f.inline_style.clone(),
+                    href: f.href.clone(),
+                });
+            }
+        }
+        NodeData::Element { name, attrs, .. } => {
+            let tag = name.local.to_string();
+            if matches!(tag.as_str(), "script" | "noscript" | "svg" | "iframe") {
+                return;
+            }
+            if tag == "head" {
+                for child in node.children.borrow().iter() {
+                    if let NodeData::Element { name, .. } = &child.data {
+                        if name.local.to_string() == "style" {
+                            collect(child, pieces, css, stack, base);
+                        }
+                    }
+                }
+                return;
+            }
+            let a = attrs.borrow();
+            let get = |key: &str| {
+                a.iter()
+                    .find(|attr| attr.name.local.to_string() == key)
+                    .map(|attr| attr.value.to_string())
+            };
+            let class = get("class");
+            let id = get("id");
+            let inline_style = get("style").unwrap_or_default();
+
+            if tag == "style" {
+                for child in node.children.borrow().iter() {
+                    if let NodeData::Text { contents } = &child.data {
+                        css.push_str(&contents.borrow());
+                        css.push('\n');
+                    }
+                }
+                return;
+            }
+            if tag == "br" || tag == "hr" {
+                pieces.push(Piece {
+                    text: "\n".into(),
+                    tag: tag.clone(),
+                    class,
+                    id,
+                    inline_style,
+                    href: None,
+                });
+                return;
+            }
+
+            let href = if tag == "a" {
+                get("href").and_then(|h| resolve_href(base, &h))
+            } else {
+                stack.last().and_then(|f| f.href.clone())
+            };
+            stack.push(Frame { tag, class, id, inline_style, href });
+            for child in node.children.borrow().iter() {
+                collect(child, pieces, css, stack, base);
+            }
+            stack.pop();
+        }
+        _ => {
+            for child in node.children.borrow().iter() {
+                collect(child, pieces, css, stack, base);
+            }
+        }
+    }
+}
+
+fn parse_html(html: &str, base: &str) -> (Vec<Piece>, Vec<CssRule>) {
+    let t = Instant::now();
+    let dom = parse_document(RcDom::default(), ParseOpts::default()).one(html);
+    let mut pieces = Vec::new();
+    let mut css = String::new();
+    collect(&dom.document, &mut pieces, &mut css, &mut Vec::new(), base);
+    let rules = parse_css(&css);
+    println!(
+        "[html] {} текстовых узлов, {} CSS-правил за {:?}",
+        pieces.len(),
+        rules.len(),
+        t.elapsed()
+    );
+    (pieces, rules)
+}
+
+#[derive(Clone, Debug)]
+struct CssRule {
+    selectors: Vec<String>,
+    props: Vec<(String, String)>,
+}
+
+fn parse_css(css: &str) -> Vec<CssRule> {
+    let mut rules = Vec::new();
+    for block in css.split('}') {
+        let (sel_part, decl_part) = match block.split_once('{') {
+            Some(v) => v,
+            None => continue,
+        };
+        let selectors: Vec<String> = sel_part
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let props: Vec<(String, String)> = decl_part
+            .split(';')
+            .filter_map(|d| d.split_once(':'))
+            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_lowercase()))
+            .collect();
+        if !selectors.is_empty() {
+            rules.push(CssRule { selectors, props });
+        }
+    }
+    rules
+}
+
+fn parse_color(value: &str) -> Option<[u8; 3]> {
+    let v = value.trim();
+    if let Some(hex) = v.strip_prefix('#') {
+        if hex.len() == 3 {
+            return Some([
+                u8::from_str_radix(&hex[0..1], 16).ok()? * 17,
+                u8::from_str_radix(&hex[1..2], 16).ok()? * 17,
+                u8::from_str_radix(&hex[2..3], 16).ok()? * 17,
+            ]);
+        }
+        if hex.len() == 6 {
+            return Some([
+                u8::from_str_radix(&hex[0..2], 16).ok()?,
+                u8::from_str_radix(&hex[2..4], 16).ok()?,
+                u8::from_str_radix(&hex[4..6], 16).ok()?,
+            ]);
+        }
+    }
+    if let Some(inside) = v.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        let nums: Vec<u8> = inside
+            .split(',')
+            .filter_map(|n| n.trim().parse::<f32>().ok())
+            .map(|n| n.clamp(0.0, 255.0) as u8)
+            .collect();
+        if nums.len() == 3 {
+            return Some([nums[0], nums[1], nums[2]]);
+        }
+    }
+    match v {
+        "white" => Some([255, 255, 255]),
+        "black" => Some([0, 0, 0]),
+        "red" => Some([220, 40, 40]),
+        "blue" => Some([40, 90, 220]),
+        "gray" | "grey" => Some([120, 120, 120]),
+        _ => None,
+    }
+}
+
+fn selector_matches(sel: &str, piece: &Piece) -> bool {
+    if let Some(id) = &piece.id {
+        if sel == format!("#{id}") {
+            return true;
+        }
+    }
+    if let Some(class) = &piece.class {
+        if sel == format!(".{class}") {
+            return true;
+        }
+    }
+    sel == piece.tag || sel == "*"
+}
+
+#[derive(Clone, Debug)]
+struct Style {
+    font_size: f32,
+    color: [u8; 3],
+    bg: Option<[u8; 3]>,
+    margin_bottom: f32,
+    bold: bool,
+    block: bool,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            font_size: 16.0,
+            color: [32, 33, 36],
+            bg: None,
+            margin_bottom: 10.0,
+            bold: false,
+            block: false,
+        }
+    }
+}
+
+fn apply_declarations(style: &mut Style, props: &[(String, String)]) {
+    for (k, v) in props {
+        match k.as_str() {
+            "color" => {
+                if let Some(c) = parse_color(v) {
+                    style.color = c;
+                }
+            }
+            "background" | "background-color" => {
+                if let Some(c) = parse_color(v) {
+                    style.bg = Some(c);
+                }
+            }
+            "font-size" => {
+                if let Some(num) = v.trim_end_matches("px").parse::<f32>().ok() {
+                    style.font_size = num.clamp(8.0, 96.0);
+                }
+            }
+            "font-weight" => {
+                if matches!(v.as_str(), "bold" | "700" | "800" | "900") {
+                    style.bold = true;
+                }
+            }
+            "margin-bottom" => {
+                if let Some(num) = v.trim_end_matches("px").parse::<f32>().ok() {
+                    style.margin_bottom = num.clamp(0.0, 200.0);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compute_style(piece: &Piece, rules: &[CssRule]) -> Style {
+    let mut s = Style::default();
+    match piece.tag.as_str() {
+        "h1" => { s.font_size = 32.0; s.bold = true; s.margin_bottom = 18.0; }
+        "h2" => { s.font_size = 26.0; s.bold = true; s.margin_bottom = 14.0; }
+        "h3" => { s.font_size = 21.0; s.bold = true; s.margin_bottom = 12.0; }
+        _ => {}
+    }
+    s.block = is_block_tag(&piece.tag);
+    if piece.tag == "hr" {
+        s.margin_bottom = 4.0;
+    }
+    for rule in rules {
+        if rule.selectors.iter().any(|sel| selector_matches(sel, piece)) {
+            apply_declarations(&mut s, &rule.props);
+        }
+    }
+    let inline: Vec<(String, String)> = piece
+        .inline_style
+        .split(';')
+        .filter_map(|d| d.split_once(':'))
+        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_lowercase()))
+        .collect();
+    apply_declarations(&mut s, &inline);
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Раскладка: потоки inline-элементов, перенос по словам, hit-боксы ссылок
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Span {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    text: String,
+    size: f32,
+    color: [u8; 3],
+    underline: bool,
+    href: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct LineBox {
+    y: i32,
+    height: i32,
+    bg: Option<[u8; 3]>,
+    spans: Vec<Span>,
+}
+
+#[derive(Default)]
+struct Document {
+    pieces: Vec<Piece>,
+    rules: Vec<CssRule>,
+    lines: Vec<LineBox>,
+    page_height: i32,
+}
+
+fn layout_flow(
+    pieces: &[Piece],
+    rules: &[CssRule],
+    font: &Font,
+    max_w: f32,
+    start_y: i32,
+    bg: Option<[u8; 3]>,
+    margin_bottom: i32,
+    out: &mut Vec<LineBox>,
+) -> i32 {
+    let max_size = pieces
+        .iter()
+        .map(|p| compute_style(p, rules).font_size)
+        .fold(16.0_f32, f32::max);
+    let line_h = (max_size * 1.4) as i32;
+
+    let mut rows: Vec<Vec<Span>> = vec![Vec::new()];
+    let mut cursor_x: f32 = 0.0;
+
+    for piece in pieces {
+        let style = compute_style(piece, rules);
+        let color = if piece.href.is_some() {
+            [32, 96, 210]
+        } else {
+            style.color
+        };
+        let underline = piece.href.is_some();
+        let space_w = font.metrics(' ', style.font_size).advance_width;
+
+        for word in piece.text.split_whitespace() {
+            let word_w: f32 = word
+                .chars()
+                .map(|c| font.metrics(c, style.font_size).advance_width)
+                .sum();
+            let need_space = !rows.last().unwrap().is_empty() && cursor_x > 0.0;
+            let prefix_w = if need_space { space_w } else { 0.0 };
+
+            if cursor_x + prefix_w + word_w > max_w && !rows.last().unwrap().is_empty() {
+                rows.push(Vec::new());
+                cursor_x = 0.0;
+            }
+            let leading = if cursor_x > 0.0 && !rows.last().unwrap().is_empty() {
+                cursor_x += space_w;
+                " ".to_string()
+            } else {
+                String::new()
+            };
+
+            if word_w > max_w {
+                for c in word.chars() {
+                    let cw = font.metrics(c, style.font_size).advance_width;
+                    if cursor_x + cw > max_w && !rows.last().unwrap().is_empty() {
+                        rows.push(Vec::new());
+                        cursor_x = 0.0;
+                    }
+                    rows.last_mut().unwrap().push(Span {
+                        x: cursor_x as i32,
+                        y: 0,
+                        width: cw as i32,
+                        height: line_h,
+                        text: c.to_string(),
+                        size: style.font_size,
+                        color,
+                        underline,
+                        href: piece.href.clone(),
+                    });
+                    cursor_x += cw;
+                }
+            } else {
+                let text = format!("{leading}{word}");
+                let width = prefix_w + word_w;
+                rows.last_mut().unwrap().push(Span {
+                    x: cursor_x as i32,
+                    y: 0,
+                    width: width as i32,
+                    height: line_h,
+                    text,
+                    size: style.font_size,
+                    color,
+                    underline,
+                    href: piece.href.clone(),
+                });
+                cursor_x += width;
+            }
+        }
+    }
+
+    let n = rows.len().max(1);
+    let flow_h = n as i32 * line_h;
+    for (i, mut spans) in rows.into_iter().enumerate() {
+        let y = start_y + i as i32 * line_h;
+        for s in &mut spans {
+            s.y = y;
+        }
+        out.push(LineBox { y, height: line_h, bg, spans });
+    }
+    start_y + flow_h + margin_bottom
+}
+
+impl Document {
+    fn layout(&mut self, width: u32, font: &Font) {
+        let t = Instant::now();
+        let max_w = (width as i32 - 2 * PAD).max(100) as f32;
+        self.lines.clear();
+        let mut y = HEADER + 20;
+        let mut flow: Vec<Piece> = Vec::new();
+        let mut flow_style: Option<Style> = None;
+
+        for piece in &self.pieces {
+            let style = compute_style(piece, &self.rules);
+            if piece.tag == "br" || piece.tag == "hr" {
+                if !flow.is_empty() {
+                    let fs = flow_style.take().unwrap();
+                    y = layout_flow(
+                        &flow, &self.rules, font, max_w, y, fs.bg, fs.margin_bottom as i32,
+                        &mut self.lines,
+                    );
+                    flow.clear();
+                }
+                let blank_h = if piece.tag == "hr" { 12 } else { (style.font_size * 1.4) as i32 };
+                self.lines.push(LineBox { y, height: blank_h, bg: None, spans: Vec::new() });
+                y += blank_h + style.margin_bottom as i32;
+                continue;
+            }
+            if style.block {
+                if !flow.is_empty() {
+                    let fs = flow_style.take().unwrap();
+                    y = layout_flow(
+                        &flow, &self.rules, font, max_w, y, fs.bg, fs.margin_bottom as i32,
+                        &mut self.lines,
+                    );
+                    flow.clear();
+                }
+                y = layout_flow(
+                    std::slice::from_ref(piece), &self.rules, font, max_w, y,
+                    style.bg, style.margin_bottom as i32, &mut self.lines,
+                );
+            } else {
+                if flow_style.is_none() {
+                    flow_style = Some(style);
+                }
+                flow.push(piece.clone());
+            }
+        }
+        if !flow.is_empty() {
+            let fs = flow_style.take().unwrap();
+            y = layout_flow(
+                &flow, &self.rules, font, max_w, y, fs.bg, fs.margin_bottom as i32,
+                &mut self.lines,
+            );
+        }
+        self.page_height = (y + 40).max(HEADER + 100);
+        println!("[layout] {} строк за {:?}", self.lines.len(), t.elapsed());
+    }
+
+    fn hit_link(&self, x: f32, y: f32) -> Option<String> {
+        for line in &self.lines {
+            if y < line.y as f32 || y > (line.y + line.height) as f32 {
+                continue;
+            }
+            for span in &line.spans {
+                if span.href.is_some()
+                    && x >= span.x as f32
+                    && x <= (span.x + span.width) as f32
+                {
+                    return span.href.clone();
+                }
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Отрисовка
+// ---------------------------------------------------------------------------
+
+fn draw_text(
+    canvas: &mut Pixmap,
+    font: &Font,
+    text: &str,
+    x: i32,
+    baseline: i32,
+    size: f32,
+    color: [u8; 3],
+) {
+    let mut cursor = x as f32;
+    for c in text.chars() {
+        let (m, bitmap) = font.rasterize(c, size);
+        if m.width > 0 && m.height > 0 {
+            let mut g = Pixmap::new(m.width as u32, m.height as u32).unwrap();
+            let data = g.data_mut();
+            for i in 0..bitmap.len() {
+                let a = bitmap[i] as u32;
+                let idx = i * 4;
+                data[idx] = ((color[0] as u32) * a / 255) as u8;
+                data[idx + 1] = ((color[1] as u32) * a / 255) as u8;
+                data[idx + 2] = ((color[2] as u32) * a / 255) as u8;
+                data[idx + 3] = a as u8;
+            }
+            canvas.draw_pixmap(
+                cursor as i32 + m.xmin,
+                baseline + m.ymin,
+                g.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+        cursor += m.advance_width;
+    }
+}
+
+fn fill_rect(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: [u8; 3]) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if let Some(r) = Rect::from_xywh(x, y, w, h) {
+        let mut p = Paint::default();
+        p.set_color_rgba8(color[0], color[1], color[2], 255);
+        pix.fill_rect(r, &p, Transform::identity(), None);
+    }
+}
+
+fn render(
+    width: u32,
+    height: u32,
+    font: &Font,
+    doc: &Document,
+    url: &str,
+    input: &str,
+    editing: bool,
+    status: &str,
+    hover_link: &Option<String>,
+    scroll: i32,
+) -> Pixmap {
+    let t = Instant::now();
+    let mut pix = Pixmap::new(width, height).unwrap();
+    pix.fill(Color::from_rgba8(255, 255, 255, 255));
+
+    // Панель навигации
+    fill_rect(&mut pix, 0.0, 0.0, width as f32, HEADER as f32, [32, 34, 41]);
+    fill_rect(&mut pix, BTN_BACK.0, BTN_BACK.1, BTN_BACK.2, BTN_BACK.3, [52, 56, 66]);
+    fill_rect(&mut pix, BTN_FWD.0, BTN_FWD.1, BTN_FWD.2, BTN_FWD.3, [52, 56, 66]);
+    fill_rect(&mut pix, BTN_RELOAD.0, BTN_RELOAD.1, BTN_RELOAD.2, BTN_RELOAD.3, [52, 56, 66]);
+    draw_text(&mut pix, font, "<", 17, 32, 18.0, [220, 225, 235]);
+    draw_text(&mut pix, font, ">", 53, 32, 18.0, [220, 225, 235]);
+    draw_text(&mut pix, font, "R", 90, 32, 15.0, [220, 225, 235]);
+
+    let ar = addr_rect(width);
+    fill_rect(&mut pix, ar.0, ar.1, ar.2, ar.3, if editing { [44, 49, 62] } else { [22, 24, 30] });
+    if editing {
+        fill_rect(&mut pix, ar.0, ar.1, ar.2, 1.0, [90, 155, 240]);
+        fill_rect(&mut pix, ar.0, ar.1 + ar.3 - 1.0, ar.2, 1.0, [90, 155, 240]);
+    }
+    let shown = if editing {
+        format!("{input}|")
+    } else {
+        url.to_string()
+    };
+    draw_text(&mut pix, font, &shown, (ar.0 + 12.0) as i32, 30, 14.0, [235, 238, 245]);
+
+    let mut content_top = HEADER;
+    if !status.is_empty() {
+        fill_rect(&mut pix, 0.0, HEADER as f32, width as f32, STATUS_H as f32, [120, 36, 40]);
+        draw_text(&mut pix, font, status, PAD, HEADER + 18, 13.0, [255, 240, 240]);
+        content_top += STATUS_H;
+    }
+
+    for line in &doc.lines {
+        let bottom = line.y + line.height;
+        if bottom < content_top - scroll || line.y - scroll >= height as i32 {
+            continue;
+        }
+        let sy = line.y - scroll;
+        if let Some(bg) = line.bg {
+            fill_rect(&mut pix, 0.0, (sy + 2).max(content_top) as f32, width as f32, (line.height - 4).max(0) as f32, bg);
+        }
+        for span in &line.spans {
+            let hovered = hover_link.as_ref() == span.href.as_ref() && span.href.is_some();
+            let color = if hovered { [200, 65, 45] } else { span.color };
+            let sy_span = span.y - scroll;
+            draw_text(&mut pix, font, &span.text, PAD + span.x, sy_span, span.size, color);
+            if span.underline {
+                let u_color = if hovered { [200, 65, 45] } else { [32, 96, 210] };
+                fill_rect(
+                    &mut pix,
+                    (PAD + span.x) as f32,
+                    (sy_span + span.height - 3) as f32,
+                    span.width as f32,
+                    if hovered { 2.0 } else { 1.0 },
+                    u_color,
+                );
+            }
+        }
+    }
+    println!("[paint] {:?}", t.elapsed());
+    pix
+}
+
+// ---------------------------------------------------------------------------
+// Приложение
+// ---------------------------------------------------------------------------
+
+struct App {
+    window: Option<Arc<Window>>,
+    surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    font: Font,
+    doc: Document,
+    url: String,
+    history: Vec<String>,
+    history_pos: usize,
+    pending_url: Option<String>,
+    scroll: i32,
+    width: u32,
+    height: u32,
+    input: String,
+    editing: bool,
+    modifiers: ModifiersState,
+    hover_link: Option<String>,
+    status: String,
+    mouse_x: f32,
+    mouse_y: f32,
+}
+
+impl App {
+    fn new(font: Font, start_url: String) -> Self {
+        Self {
+            window: None,
+            surface: None,
+            font,
+            doc: Document::default(),
+            url: start_url.clone(),
+            history: Vec::new(),
+            history_pos: 0,
+            pending_url: Some(start_url),
+            scroll: 0,
+            width: 900,
+            height: 700,
+            input: String::new(),
+            editing: false,
+            modifiers: ModifiersState::empty(),
+            hover_link: None,
+            status: String::new(),
+            mouse_x: 0.0,
+            mouse_y: 0.0,
+        }
+    }
+
+    fn clamp_scroll(&mut self) {
+        let visible = (self.height as i32 - HEADER - STATUS_H).max(100);
+        self.scroll = self.scroll.clamp(0, (self.doc.page_height - visible).max(0));
+    }
+
+    fn redraw(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn load(&mut self, url: String, push_history: bool) {
+        match fetch(&url).map(|html| parse_html(&html, &url)) {
+            Ok((pieces, rules)) => {
+                self.doc = Document { pieces, rules, lines: Vec::new(), page_height: 0 };
+                self.url = url.clone();
+                if push_history {
+                    self.history.truncate(self.history_pos + 1);
+                    self.history.push(url);
+                    self.history_pos = self.history.len() - 1;
+                }
+                self.doc.layout(self.width, &self.font);
+                self.scroll = 0;
+                self.status.clear();
+                self.editing = false;
+                self.hover_link = None;
+            }
+            Err(e) => {
+                self.status = e;
+                self.editing = false;
+            }
+        }
+        self.clamp_scroll();
+        if let Some(w) = &self.window {
+            w.set_title(&format!("MICA — {}", self.url));
+        }
+        self.redraw();
+    }
+
+    fn navigate(&mut self, raw: &str) {
+        match normalize_url(raw) {
+            Ok(u) => self.load(u, true),
+            Err(e) => {
+                self.status = e;
+                self.editing = false;
+                self.redraw();
+            }
+        }
+    }
+
+    fn go_back(&mut self) {
+        if self.history_pos > 0 {
+            self.history_pos -= 1;
+            let u = self.history[self.history_pos].clone();
+            self.load(u, false);
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if self.history_pos + 1 < self.history.len() {
+            self.history_pos += 1;
+            let u = self.history[self.history_pos].clone();
+            self.load(u, false);
+        }
+    }
+
+    fn focus_address(&mut self) {
+        self.editing = true;
+        self.input.clear();
+        self.redraw();
+    }
+
+    fn on_key(&mut self, key: Key, text: Option<&str>) {
+        let ctrl = self.modifiers.control_key();
+        let alt = self.modifiers.alt_key();
+
+        if ctrl && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("l")) {
+            self.focus_address();
+            return;
+        }
+        if alt && key == Key::Named(NamedKey::ArrowLeft) {
+            self.go_back();
+            return;
+        }
+        if alt && key == Key::Named(NamedKey::ArrowRight) {
+            self.go_forward();
+            return;
+        }
+        if key == Key::Named(NamedKey::F5) {
+            let u = self.url.clone();
+            self.load(u, false);
+            return;
+        }
+
+        if self.editing {
+            match key {
+                Key::Named(NamedKey::Enter) => {
+                    let s = self.input.clone();
+                    self.navigate(&s);
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.editing = false;
+                    self.redraw();
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.input.pop();
+                    self.redraw();
+                }
+                _ => {
+                    if !ctrl && !alt {
+                        if let Some(t) = text {
+                            self.input.push_str(t);
+                            self.redraw();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        match key {
+            Key::Named(NamedKey::ArrowDown) => self.scroll += 60,
+            Key::Named(NamedKey::ArrowUp) => self.scroll -= 60,
+            Key::Named(NamedKey::PageDown) => self.scroll += 500,
+            Key::Named(NamedKey::PageUp) => self.scroll -= 500,
+            Key::Named(NamedKey::Home) => self.scroll = 0,
+            Key::Named(NamedKey::End) => self.scroll = self.doc.page_height,
+            _ => {}
+        }
+        self.clamp_scroll();
+        self.redraw();
+    }
+
+    fn on_mouse_down(&mut self, x: f32, y: f32) {
+        if in_rect(x, y, BTN_BACK) {
+            self.go_back();
+            return;
+        }
+        if in_rect(x, y, BTN_FWD) {
+            self.go_forward();
+            return;
+        }
+        if in_rect(x, y, BTN_RELOAD) {
+            let u = self.url.clone();
+            self.load(u, false);
+            return;
+        }
+        if in_rect(x, y, addr_rect(self.width)) {
+            self.focus_address();
+            return;
+        }
+        if let Some(href) = self.doc.hit_link(x, y + self.scroll as f32) {
+            self.navigate(&href);
+        }
+    }
+
+    fn on_cursor_moved(&mut self, x: f32, y: f32) {
+        let link = if y > HEADER as f32 {
+            self.doc.hit_link(x, y + self.scroll as f32)
+        } else {
+            None
+        };
+        if link != self.hover_link {
+            self.hover_link = link;
+            if let Some(w) = &self.window {
+                w.set_cursor(if self.hover_link.is_some() {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                });
+            }
+            self.redraw();
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let window = Arc::new(
+            event_loop
+                .create_window(
+                    WindowAttributes::default()
+                        .with_title("MICA — мини-движок")
+                        .with_inner_size(LogicalSize::new(900.0, 700.0)),
+                )
+                .unwrap(),
+        );
+        let context = softbuffer::Context::new(window.clone()).unwrap();
+        let surface = softbuffer::Surface::new(&context, window.clone()).unwrap();
+        self.window = Some(window);
+        self.surface = Some(surface);
+        if let Some(u) = self.pending_url.take() {
+            self.navigate(&u);
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => (y * 40.0) as i32,
+                    MouseScrollDelta::PixelDelta(p) => p.y as i32,
+                };
+                self.scroll -= dy;
+                self.clamp_scroll();
+                self.redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse_x = position.x as f32;
+                self.mouse_y = position.y as f32;
+                self.on_cursor_moved(self.mouse_x, self.mouse_y);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.on_mouse_down(self.mouse_x, self.mouse_y);
+            }
+            WindowEvent::KeyboardInput {
+                event: winit::event::KeyEvent { state: ElementState::Pressed, logical_key, text, .. },
+                ..
+            } => {
+                self.on_key(logical_key, text.as_deref());
+            }
+            WindowEvent::RedrawRequested => {
+                let Some(window) = &self.window else { return };
+                let Some(surface) = &mut self.surface else { return };
+                let size = window.inner_size();
+                let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+                if w.get() != self.width || h.get() != self.height {
+                    self.width = w.get();
+                    self.height = h.get();
+                    self.doc.layout(self.width, &self.font);
+                    let visible = (self.height as i32 - HEADER - STATUS_H).max(100);
+                    self.scroll = self.scroll.clamp(0, (self.doc.page_height - visible).max(0));
+                }
+                surface.resize(w, h).unwrap();
+                let pix = render(
+                    w.get(), h.get(), &self.font, &self.doc, &self.url, &self.input,
+                    self.editing, &self.status, &self.hover_link, self.scroll,
+                );
+                let mut buffer = surface.buffer_mut().unwrap();
+                for (dst, px) in buffer.iter_mut().zip(pix.data().chunks_exact(4)) {
+                    *dst = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
+                }
+                buffer.present().unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let start = std::env::args().nth(1).unwrap_or_else(|| "https://ya.ru".into());
+    let font_data = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf")
+        .or_else(|_| std::fs::read("C:\\Windows\\Fonts\\arial.ttf"))?;
+    let font = Font::from_bytes(font_data, FontSettings::default())?;
+
+    let event_loop = winit::event_loop::EventLoop::new()?;
+    let mut app = App::new(font, start);
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
